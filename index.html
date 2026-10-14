@@ -364,6 +364,25 @@ input,textarea{font:inherit;color:inherit}
   width:100%;border:1px solid var(--line);border-radius:12px;background:var(--surface-2);
   padding:11px 13px;font-size:16px;font-family:var(--f-body);resize:vertical;min-height:70px;
 }
+.notesave{align-self:flex-end}
+
+/* "Add an exercise" at the foot of a workout */
+.addex{padding:16px;display:flex;flex-direction:column;gap:10px}
+.addex-h{font-family:var(--f-display);font-weight:700;font-size:20px;letter-spacing:-.01em}
+.addex-picks{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}
+.addex-picks button{
+  min-height:40px;padding:6px 12px;border:1px solid var(--line);border-radius:999px;
+  background:var(--surface);color:var(--ink-2);font-size:14px;font-weight:600;
+}
+.addex-picks button:active{background:var(--accent-soft);color:var(--accent-text);border-color:var(--accent)}
+.addex input{
+  width:100%;min-height:48px;border:1px solid var(--line);border-radius:12px;background:var(--surface);
+  padding:11px 13px;font-size:16px;
+}
+.addex .hands{align-self:flex-start}
+.addex .altswap{align-self:center}
+.ex-added{font-size:11px;color:var(--accent-text);letter-spacing:.1em;text-transform:uppercase;font-weight:600;margin-bottom:-8px}
+
 .bandrow{display:flex;align-items:center;gap:10px}
 .bandrow label{font-size:15px;color:var(--ink-2);font-weight:600;white-space:nowrap}
 .bandrow input{
@@ -397,6 +416,7 @@ input,textarea{font:inherit;color:inherit}
 .rest button:active{background:var(--accent-soft);color:var(--accent-text)}
 .rest button.skip{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 .rest button.skip:active{filter:brightness(.9);color:var(--accent-ink)}
+.rest button.x{padding:10px 14px;font-size:20px;line-height:1;color:var(--ink-3)}
 
 /* ---------- history / settings ---------- */
 .h-item{padding:14px 16px;border-top:1px solid var(--line-soft)}
@@ -615,7 +635,7 @@ const HANDS_DEFAULT = { one_arm_row:"one" };
 
 /* Bumped on every publish, and shown at the foot of Settings, so it is possible to tell from
    the phone which build is actually running. */
-const BUILD = "2026-09-29c";
+const BUILD = "2026-10-14a";
 
 /* Bumped when the coaching rules change, so the app replays her history once under the new rules
    and the next recommendation matches them. 2 = judged on the sets she actually did (2026-09-29). */
@@ -642,6 +662,10 @@ const S = {
   sessions: [],
   draft: null,           // {day, squat, ham, startedAt, entries:{exId:{weight,band,note,sets:[]}}}
   rest: null,            // {exId, endsAt, total}
+  restUndo: null,        // the rest she just tapped Done on, offered back for a while: {...rest, until}
+  addOpen: false,        // the "Add an exercise" form at the foot of a workout
+  addName: "",           // what she has typed in it so far
+  addBw: false,          // the exercise she is typing in uses no weight
   openNotes: {},
   physioOpen: false,
   armDitch: false,       // first tap on "Throw this one away" arms it, second tap does it
@@ -765,9 +789,55 @@ function exercisesFor(day, rot){
   return PROGRAM[day].slots.map(s => resolve(s, rot));
 }
 
+/* ---------- exercises added mid-workout ----------
+   Either one from another day of the programme (it brings its own plan and coaching with it) or
+   one she types in herself. A typed-in exercise gets a plain default plan, and is rebuilt from
+   what History saved about it, so it has a "Last time" and coaching from its second outing on. */
+function customId(name){
+  const slug = String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  return "x_" + (slug || Date.now());
+}
+function customEx(c){
+  const ov = S.settings[c.id] || {};
+  const ex = Object.assign({ id:c.id, name:c.name, sets:3, repLow:8, repHigh:12, rest:90, inc:5 },
+                           ov, { custom:true, bw:!!c.bw });
+  if (ov.inc == null) ex.inc = (!c.bw && equipFor(ex) === "dumbbell") ? 2.5 : 5;
+  return ex;
+}
+/* No weight box: a band, or her own bodyweight. */
+function noLoad(ex){ return !!(ex.banded || ex.bw); }
+
+/* Today's list: the day's plan, then anything she added just for this workout. */
+function draftExercises(){
+  const d = S.draft;
+  const list = exercisesFor(d.day, draftRot());
+  for (const x of (d.extras || [])) {
+    if (list.some(e => e.id === x.id)) continue;
+    const ex = x.custom ? customEx(x) : exDefById(x.id);
+    if (ex) { ex.extra = true; list.push(ex); }
+  }
+  return list;
+}
+/* What the "Add an exercise" form offers: every programme exercise not already on today's list,
+   then the ones she has typed in before, most recent first. */
+function addPicks(){
+  const have = {};
+  for (const e of draftExercises()) have[e.id] = 1;
+  const prog = [], mine = [];
+  for (const d of DAYS) for (const slot of PROGRAM[d].slots) {
+    for (const o of (slot.alt ? slot.options : [{ id:slot.id, name:slot.name }])) {
+      if (!have[o.id]) { have[o.id] = 1; prog.push({ id:o.id, name:o.name }); }
+    }
+  }
+  for (const s of S.sessions) for (const e of (s.entries || [])) {
+    if (e.custom && !have[e.id]) { have[e.id] = 1; mine.push({ id:e.id, name:e.name, custom:true, bw:!!e.bw }); }
+  }
+  return { prog: prog, mine: mine.slice(0, 8) };
+}
+
 /* ---------- equipment ---------- */
 function equipFor(ex){
-  if (ex.banded) return null;
+  if (noLoad(ex)) return null;
   if (ex.id === "trap_bar") return "trap";           // deadlifts are always the trap bar
   const ov = S.settings[ex.id] || {};
   return EQUIP[ov.equip] ? ov.equip : (EQUIP_DEFAULT[ex.id] || "total");
@@ -882,6 +952,7 @@ function firstTarget(ex){
     chip: "First time",
     msg: ex.banded
       ? "Log the band you use and how many you get."
+      : ex.bw ? "Log how many you get."
       : "Type the weight you plan to use. From then on it fills itself in."
   };
 }
@@ -922,7 +993,7 @@ function progress(ex, entry, prev){
     next = was
       ? Object.assign({}, was, { msg: lead + " " + base, base: base })
       : { weight:w, reps:ex.repLow, tone:"hold", chip:"Same again",
-          msg: lead + (ex.banded ? " Same band again." : " Same weight again.") };
+          msg: lead + (ex.banded ? " Same band again." : ex.bw ? " Same again." : " Same weight again.") };
   } else if (!hitLow) {
     stalls += 1;
     if (stalls >= 2) {
@@ -942,7 +1013,8 @@ function progress(ex, entry, prev){
       }
     } else {
       next = { weight:w, reps:ex.repLow, tone:"hold", chip:"Repeat",
-        msg:"You came up short of " + ex.repLow + ". Same weight again, get every set to " + ex.repLow + "." };
+        msg:"You came up short of " + ex.repLow + "." + (ex.bw ? "" : " Same weight again,") +
+            " Get every set to " + ex.repLow + "." };
     }
   } else if (hitTop && avgRpe != null && avgRpe >= 9) {
     stalls = 0;
@@ -1081,6 +1153,7 @@ function startSession(day){
     entries: {},
     note: ""
   };
+  S.addOpen = false; S.addName = ""; S.addBw = false;
   saveDraft();
   S.view = "session";
   render();
@@ -1109,7 +1182,7 @@ function entryTarget(ex, e){
 }
 
 function logSet(exId){
-  const ex = exercisesFor(S.draft.day, draftRot()).find(e => e.id === exId);
+  const ex = draftExercises().find(e => e.id === exId);
   const e = entryFor(ex);
   const wEl = document.getElementById("w_" + exId);
   const rEl = document.getElementById("r_" + exId);
@@ -1118,13 +1191,13 @@ function logSet(exId){
   const w = (raw == null || isNaN(raw)) ? null : (isPerSide(ex) ? totalFrom(ex, raw) : raw);
   const r = rEl ? Number(rEl.value) : ex.repLow;
   if (!r || r < 1) return;
-  if (!ex.banded && wEl && (w == null || isNaN(w))) {
+  if (!noLoad(ex) && wEl && (w == null || isNaN(w))) {
     wEl.focus();
     return;
   }
   // The set keeps its own weight. e.weight is just the last one used, so the box for the
   // next set starts there.
-  e.weight = ex.banded ? null : w;
+  e.weight = noLoad(ex) ? null : w;
   e.blank = false;
   delete e.typed;
   e.sets.push({ reps: r, rpe: null, weight: e.weight });
@@ -1138,6 +1211,39 @@ function undoSet(exId, i){
   e.sets.splice(i, 1);
   saveDraft();
   render();
+}
+/* Put an exercise on today's list. x is {id} for one from the programme, or
+   {id, name, custom:true, bw} for one she typed in. */
+function addExtra(x){
+  const d = S.draft;
+  if (!d) return;
+  if (!draftExercises().some(e => e.id === x.id)) {
+    d.extras = (d.extras || []).concat([x]);
+    saveDraft();
+  }
+  S.addOpen = false; S.addName = ""; S.addBw = false;
+  render();
+}
+/* The typed-in name. One that matches an exercise she already has is that exercise. */
+function addTyped(){
+  const el = document.getElementById("addex_name");
+  const name = (el ? el.value : S.addName).trim().replace(/\s+/g, " ");
+  if (!name) { if (el) el.focus(); return; }
+  const low = name.toLowerCase();
+  const p = addPicks();
+  const known = p.prog.concat(p.mine).find(o => o.name.toLowerCase() === low);
+  if (known) { addExtra(known.custom ? known : { id:known.id }); return; }
+  addExtra({ id:customId(name), name:name, custom:true, bw:S.addBw });
+}
+/* Only while nothing is logged on it, so a tap here can never lose a set. */
+function removeExtra(exId){
+  const d = S.draft;
+  if (!d) return;
+  const e = d.entries[exId];
+  if (e && e.sets.length) return;
+  d.extras = (d.extras || []).filter(x => x.id !== exId);
+  delete d.entries[exId];
+  saveDraft(); render();
 }
 function setRpe(exId, i, v){
   const e = S.draft.entries[exId];
@@ -1154,23 +1260,27 @@ async function finishSession(){
 
 async function doFinish(){
   const d = S.draft;
-  const rot = draftRot();
-  const list = exercisesFor(d.day, rot);
+  const list = draftExercises();
   const entries = [];
   // Everything on the plan is recorded. An exercise with no sets is kept and marked skipped,
   // so History shows what was missed instead of quietly pretending it was never on the list.
+  // One she added today and then never did was never really on the list, so it is dropped.
   for (const ex of list) {
     const e = d.entries[ex.id];
     const done = !!(e && e.sets.length);
-    entries.push({
+    if (ex.extra && !done) continue;
+    const en = {
       id: ex.id, name: ex.name,
       weight: done ? topWeight(e) : null,
       band: (e && e.band) || null,
-      equip: ex.banded ? null : equipFor(ex), hands: handsFor(ex),
+      equip: noLoad(ex) ? null : equipFor(ex), hands: handsFor(ex),
       note: (e && e.note) || "", date: d.date,
       skipped: !done,
       sets: done ? e.sets.map(s => ({ reps:s.reps, rpe:s.rpe, weight:setW(s, e) })) : []
-    });
+    };
+    if (ex.extra) en.extra = true;
+    if (ex.custom) { en.custom = true; if (ex.bw) en.bw = true; }
+    entries.push(en);
   }
   if (!entries.some(function(x){ return !x.skipped; })) {
     // Nothing was logged, so there is nothing to lose. Closing it needs no confirmation,
@@ -1427,6 +1537,7 @@ function backupLine(){
 let restTick = null;
 function startRest(ex){
   const secs = ex.rest || 90;
+  S.restUndo = null;
   S.rest = { exId: ex.id, name: ex.name, startedAt: Date.now(), endsAt: Date.now() + secs*1000, total: secs };
   scheduleAlarm(secs);
   if (restTick) clearInterval(restTick);
@@ -1441,7 +1552,41 @@ function bumpRest(delta){
 }
 function stopRest(){
   S.rest = null;
+  S.restUndo = null;
   cancelAlarm();
+  if (restTick) { clearInterval(restTick); restTick = null; }
+  renderRest();
+}
+/* Done on the timer. A tap meant for something else (the keyboard, a note) used to throw the
+   rest away for good, so the bar stays as "Timer closed" with Resume and Restart until that rest
+   would have run out, and never for less than 30 seconds. The countdown keeps going underneath,
+   so Resume lands on the right time. */
+function closeRest(){
+  const r = S.rest;
+  if (!r) return;
+  stopRest();
+  S.restUndo = Object.assign({}, r, { until: Math.max(Date.now() + 30000, r.endsAt) });
+  restTick = setInterval(renderRest, 1000);
+  renderRest();
+}
+function resumeRest(){
+  const u = S.restUndo;
+  if (!u) return;
+  S.restUndo = null;
+  S.rest = { exId:u.exId, name:u.name, startedAt:u.startedAt, endsAt:u.endsAt, total:u.total };
+  // If the rest ran out while the timer was closed, the alarm has nothing left to warn about.
+  const left = (u.endsAt - Date.now()) / 1000;
+  if (left > 0) scheduleAlarm(left); else cancelAlarm();
+  if (restTick) clearInterval(restTick);
+  restTick = setInterval(renderRest, 250);
+  renderRest();
+}
+function restartRest(){
+  const u = S.restUndo;
+  if (u) startRest({ id:u.exId, name:u.name, rest:u.total });
+}
+function dismissRestUndo(){
+  S.restUndo = null;
   if (restTick) { clearInterval(restTick); restTick = null; }
   renderRest();
 }
@@ -1455,6 +1600,26 @@ function renderRest(){
   const m = document.getElementById("restmount");
   if (!m) return;
   if (!S.rest) {
+    const u = S.restUndo;
+    if (u && S.draft && Date.now() < u.until) {
+      const key = "undo|" + u.exId + "|" + u.startedAt;
+      if (restKey !== key || !m.firstChild) {
+        m.innerHTML =
+          '<div class="rest"><div class="rest-in">' +
+            '<div class="rest-meta"><b>Timer closed</b><span id="restname"></span></div>' +
+            '<button data-act="restback" class="skip" type="button">Resume</button>' +
+            '<button data-act="restagain" type="button">Restart</button>' +
+            '<button data-act="restx" class="x" type="button" aria-label="Close for good">&times;</button>' +
+          '</div></div>';
+        restKey = key;
+      }
+      const left = (u.endsAt - Date.now()) / 1000;
+      const t = u.name + (left > 0 ? " · " + mmss(left) + " left" : " · rest is up");
+      const nm = document.getElementById("restname");
+      if (nm && nm.textContent !== t) nm.textContent = t;
+      return;
+    }
+    if (u) { S.restUndo = null; if (restTick) { clearInterval(restTick); restTick = null; } }
     if (restKey !== null || m.firstChild) { m.innerHTML = ""; restKey = null; }
     buzzed = false;
     return;
@@ -1630,21 +1795,21 @@ function setsBlock(ex, e, t){
     const wVal = ((e.blank && e.typed == null) || totalVal == null) ? "" : (perSide ? perSideFrom(ex, totalVal) : totalVal);
     const rVal = prevSet ? prevSet.reps : t.reps;
     h += '<div class="capt">' +
-         (ex.banded ? '' : '<b>' + weightCaption(ex) + '</b>') + '<b>Reps</b></div>';
+         (noLoad(ex) ? '' : '<b>' + weightCaption(ex) + '</b>') + '<b>Reps</b></div>';
     h += '<div class="row">';
-    if (!ex.banded) {
+    if (!noLoad(ex)) {
       h += '<div class="step w">' +
            '<button data-act="w-" data-ex="' + ex.id + '" type="button" aria-label="Less weight">&minus;</button>' +
            '<input id="w_' + ex.id + '" data-act="wv" data-ex="' + ex.id + '" type="number" inputmode="decimal" step="' +
            weightStep(ex) + '" value="' + wVal + '" placeholder="lb" aria-label="' + (perSide ? 'Weight per side' : 'Weight') + '">' +
            '<button data-act="w+" data-ex="' + ex.id + '" type="button" aria-label="More weight">+</button></div>';
     }
-    h += '<div class="step r"' + (ex.banded ? ' style="flex:1"' : '') + '>' +
+    h += '<div class="step r"' + (noLoad(ex) ? ' style="flex:1"' : '') + '>' +
          '<button data-act="r-" data-ex="' + ex.id + '" type="button" aria-label="Fewer reps">&minus;</button>' +
          '<input id="r_' + ex.id + '" type="number" inputmode="numeric" step="1" value="' + rVal + '" aria-label="Reps">' +
          '<button data-act="r+" data-ex="' + ex.id + '" type="button" aria-label="More reps">+</button></div>';
     h += '</div>';
-    if (!ex.banded && totalLine(ex, wVal) !== "") {
+    if (!noLoad(ex) && totalLine(ex, wVal) !== "") {
       h += '<div class="totline" id="tot_' + ex.id + '">' + totalLine(ex, wVal) + '</div>';
     }
     h += '<button class="tick" data-act="log" data-ex="' + ex.id + '" type="button">' +
@@ -1662,7 +1827,7 @@ function setsBlock(ex, e, t){
    Main lifts only. Three steps on a bar (empty bar, about 60%, about 85%), two on dumbbells or a
    typed total. Nothing here is saved to History or touches the coaching. */
 function warmupSets(ex, W){
-  if (!ex.main || ex.banded || W == null || !(W > 0)) return [];
+  if (!ex.main || noLoad(ex) || W == null || !(W > 0)) return [];
   const eq = equipFor(ex);
   const steps = [[0.6, 5], [0.85, 2]];
   const out = [];
@@ -1699,7 +1864,7 @@ function updateWarm(exId){
   const box = document.getElementById("warm_" + exId);
   const el = document.getElementById("w_" + exId);
   if (!box || !el || !S.draft) return;
-  const ex = exercisesFor(S.draft.day, draftRot()).find(x => x.id === exId);
+  const ex = draftExercises().find(x => x.id === exId);
   if (!ex) return;
   const e = entryFor(ex);
   const raw = el.value === "" ? null : Number(el.value);
@@ -1730,9 +1895,8 @@ function warmBlock(ex, W){
 
 function viewSession(){
   const d = S.draft;
-  const rot = draftRot();
   const P = PROGRAM[d.day];
-  const list = exercisesFor(d.day, rot);
+  const list = draftExercises();
 
   let h = '<div class="sessbar"><h1>' + d.day + ' &middot; ' + esc(P.name) + '</h1>' +
           '<button class="fin" data-act="finish" type="button">Finish</button></div>';
@@ -1742,9 +1906,10 @@ function viewSession(){
     const e = entryFor(ex);
     const t = targetFor(ex);
     const lift = S.lifts[ex.id];
-    const slot = PROGRAM[d.day].slots.find(s => s.alt && s.options.some(o => o.id === ex.id));
+    const slot = !ex.extra && PROGRAM[d.day].slots.find(s => s.alt && s.options.some(o => o.id === ex.id));
 
     h += '<div class="card ex">';
+    if (ex.extra) h += '<div class="ex-added">Added today</div>';
     h += '<div class="ex-head"><h2>' + esc(ex.name) + '</h2><span class="chip ' + t.tone + '">' + esc(t.chip) + '</span></div>';
     h += '<div class="ex-sub">' + ex.sets + ' sets &times; ' +
          (ex.repLow === ex.repHigh ? ex.repLow : ex.repLow + "-" + ex.repHigh) + ' reps &middot; rest ' +
@@ -1778,7 +1943,7 @@ function viewSession(){
       h += '<button class="altswap" data-act="five" data-ex="' + ex.id + '" type="button">' +
            (ex.sets === 5 ? "Switch to 4 sets of 6-8" : "Switch to 5 sets of 5-6") + '</button>';
     }
-    if (!ex.banded && ex.id !== "trap_bar") {
+    if (!noLoad(ex) && ex.id !== "trap_bar") {
       const eq = equipFor(ex);
       h += '<div class="eqlbl">Lifting with</div><div class="eqpick">' +
            EQUIP_ORDER.map(k => '<button data-act="eqpick" data-ex="' + ex.id + '" data-v="' + k + '" class="' +
@@ -1800,11 +1965,41 @@ function viewSession(){
     if (open) {
       h += '<textarea class="note" data-act="notetext" data-ex="' + ex.id +
            '" placeholder="Anything worth remembering next time">' + esc(e.note) + '</textarea>';
+      // Its own button to tap when the note is written, so Done on the rest timer never
+      // looks like the way to send it.
+      h += '<button class="bkbtn notesave" data-act="note" data-ex="' + ex.id + '" type="button">Save note</button>';
+    }
+    if (ex.extra && !e.sets.length) {
+      h += '<button class="altswap" data-act="addexrm" data-ex="' + ex.id + '" type="button">Take it off today\'s list</button>';
     }
     h += '</div>';
   }
 
+  h += addExBlock();
   h += '<button class="big" data-act="finish" type="button">Finish workout</button>';
+  return h;
+}
+
+/* "+ Add an exercise", and the small form it opens. */
+function addExBlock(){
+  if (!S.addOpen) {
+    return '<button class="addset" data-act="addexopen" type="button">+ Add an exercise</button>';
+  }
+  const p = addPicks();
+  const pick = o => '<button data-act="addexpick" data-ex="' + esc(o.id) + '" type="button">' + esc(o.name) + '</button>';
+  let h = '<div class="card addex"><div class="addex-h">Add an exercise</div>';
+  if (p.prog.length) h += '<div class="eqlbl">From your programme</div><div class="addex-picks">' + p.prog.map(pick).join("") + '</div>';
+  if (p.mine.length) h += '<div class="eqlbl">Ones you added before</div><div class="addex-picks">' + p.mine.map(pick).join("") + '</div>';
+  h += '<div class="eqlbl">Or type a new one</div>' +
+       '<input id="addex_name" data-act="addexname" type="text" autocomplete="off" autocapitalize="words" ' +
+       'enterkeyhint="done" placeholder="e.g. Hip thrusts" value="' + esc(S.addName) + '" aria-label="Exercise name">' +
+       '<div class="hands">' +
+         '<button data-act="addexbw" data-v="off" class="' + (S.addBw ? "" : "on") + '" type="button">With weight</button>' +
+         '<button data-act="addexbw" data-v="on" class="' + (S.addBw ? "on" : "") + '" type="button">Bodyweight</button>' +
+       '</div>' +
+       '<button class="tick" data-act="addexgo" type="button">Add it to today</button>' +
+       '<button class="altswap" data-act="addexclose" type="button">Cancel</button>';
+  h += '<div class="foot">Just for this workout. Your usual plan stays the same.</div></div>';
   return h;
 }
 
@@ -1851,6 +2046,13 @@ function exDefById(id){
         const r = {}; r[slot.alt] = id;
         return resolve(slot, r);
       }
+    }
+  }
+  // One she typed in herself: rebuilt from what was saved about it.
+  if (/^x_/.test(id)) {
+    for (const x of ((S.draft && S.draft.extras) || [])) if (x.id === id && x.custom) return customEx(x);
+    for (const s of S.sessions) for (const e of (s.entries || [])) {
+      if (e.id === id && e.custom) return customEx({ id:id, name:e.name, bw:e.bw });
     }
   }
   return null;
@@ -2270,7 +2472,7 @@ function stepInput(id, delta, min){
 function updateTotal(exId){
   const line = document.getElementById("tot_" + exId);
   if (!line || !S.draft) return;
-  const ex = exercisesFor(S.draft.day, draftRot()).find(e => e.id === exId);
+  const ex = draftExercises().find(e => e.id === exId);
   const el = document.getElementById("w_" + exId);
   if (!ex || !el) return;
   line.innerHTML = totalLine(ex, el.value);
@@ -2282,7 +2484,7 @@ document.addEventListener("click", function(ev){
   const a = b.getAttribute("data-act");
   if (a !== "ditch" && S.armDitch) S.armDitch = false;   // any other tap disarms it
   const exId = b.getAttribute("data-ex");
-  const curEx = () => exId && S.draft ? exercisesFor(S.draft.day, draftRot()).find(e => e.id === exId) : null;
+  const curEx = () => exId && S.draft ? draftExercises().find(e => e.id === exId) : null;
 
   if (a === "errclose") { lastError = null; renderErrorBar(); return; }
 
@@ -2435,7 +2637,29 @@ document.addEventListener("click", function(ev){
 
     case "rest-": bumpRest(-30); break;
     case "rest+": bumpRest(30); break;
-    case "rest0": stopRest(); break;
+    case "rest0": closeRest(); break;
+    case "restback": resumeRest(); break;
+    case "restagain": restartRest(); break;
+    case "restx": dismissRestUndo(); break;
+
+    case "addexopen": S.addOpen = true; render(); break;
+    case "addexclose": S.addOpen = false; S.addName = ""; S.addBw = false; render(); break;
+    case "addexbw": {
+      // Keep whatever she has typed so far across the re-render.
+      const el = document.getElementById("addex_name");
+      if (el) S.addName = el.value;
+      S.addBw = (b.getAttribute("data-v") === "on");
+      render();
+      break;
+    }
+    case "addexpick": {
+      const p = addPicks();
+      const o = p.prog.concat(p.mine).find(x => x.id === exId);
+      if (o) addExtra(o.custom ? o : { id:o.id });
+      break;
+    }
+    case "addexgo": addTyped(); break;
+    case "addexrm": removeExtra(exId); break;
 
     case "psets-": case "psets+": case "plow-": case "plow+": case "phigh-": case "phigh+": {
       const ex = exDefById(exId);
@@ -2491,7 +2715,12 @@ function defaultRest(id){
 
 document.addEventListener("input", function(ev){
   const el = ev.target.closest("[data-act]");
-  if (el && el.getAttribute("data-act") === "wv") { updateTotal(el.getAttribute("data-ex")); updateWarm(el.getAttribute("data-ex")); }
+  if (!el) return;
+  const a = el.getAttribute("data-act"), exId = el.getAttribute("data-ex");
+  if (a === "wv") { updateTotal(exId); updateWarm(exId); }
+  else if (a === "addexname") S.addName = el.value;
+  // Saved as she types, not only when the box loses focus, so no tap anywhere can lose a note.
+  else if (a === "notetext" && S.draft && S.draft.entries[exId]) { S.draft.entries[exId].note = el.value; saveDraft(); }
 });
 
 document.addEventListener("change", function(ev){
@@ -2549,6 +2778,9 @@ document.addEventListener("keydown", function(ev){
   if (ev.key === "Enter" && ev.target.id && /^[wr]_/.test(ev.target.id)) {
     ev.preventDefault();
     logSet(ev.target.id.slice(2));
+  } else if (ev.key === "Enter" && ev.target.id === "addex_name") {
+    ev.preventDefault();
+    try { addTyped(); } catch(e){ showError("Add an exercise", e); }
   }
 });
 
