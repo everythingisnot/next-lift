@@ -635,11 +635,29 @@ const HANDS_DEFAULT = { one_arm_row:"one" };
 
 /* Bumped on every publish, and shown at the foot of Settings, so it is possible to tell from
    the phone which build is actually running. */
-const BUILD = "2026-10-14a";
+const BUILD = "2026-12-05a";
 
 /* Bumped when the coaching rules change, so the app replays her history once under the new rules
    and the next recommendation matches them. 2 = judged on the sets she actually did (2026-09-29). */
 const COACH_V = 2;
+
+/* Loaded carries (suitcase, farmer's) are held for time, not counted in reps. The number she logs
+   for each set is seconds. Coaching adds time first: 15 seconds a session until every set reaches
+   2:00, then the weight goes up and the time starts again at 1:00. The carry is there for core
+   endurance, so time is the main thing to build; weight comes after. Bumped (timedV) when these
+   rules change, so her carry history is replayed once under them. */
+const TIMED = { low:60, high:120, step:15 };
+const TIMED_V = 1;
+function carryName(name){ return /\bcarr(y|ies|ied|ying)\b/i.test(String(name || "")); }
+/* A finished entry in History: flagged when saved, or recognised by its name for older ones. */
+function isTimedEntry(e){ return !!(e && (e.timed || carryName(e.name))); }
+/* A set's number as she would say it: "1:15" for a carry, "8" for everything else. */
+function repTxt(timed, r){ return timed ? mmss(r) : String(r); }
+/* "8-12 reps", or "1:00-2:00" for a carry. */
+function rangeTxt(ex){
+  if (ex.timed) return ex.repLow === ex.repHigh ? mmss(ex.repLow) : mmss(ex.repLow) + "-" + mmss(ex.repHigh);
+  return (ex.repLow === ex.repHigh ? ex.repLow : ex.repLow + "-" + ex.repHigh) + " reps";
+}
 
 /* Every date the app writes is an Ottawa date, whatever clock the phone or browser is on.
    toISOString() is UTC, which put any workout started after 8pm (7pm in winter) on tomorrow. */
@@ -802,6 +820,11 @@ function customEx(c){
   const ex = Object.assign({ id:c.id, name:c.name, sets:3, repLow:8, repHigh:12, rest:90, inc:5 },
                            ov, { custom:true, bw:!!c.bw });
   if (ov.inc == null) ex.inc = (!c.bw && equipFor(ex) === "dumbbell") ? 2.5 : 5;
+  if (carryName(c.name)) {
+    ex.timed = true;
+    if (ov.repLow == null)  ex.repLow  = TIMED.low;
+    if (ov.repHigh == null) ex.repHigh = TIMED.high;
+  }
   return ex;
 }
 /* No weight box: a band, or her own bodyweight. */
@@ -927,13 +950,14 @@ function setsSummary(e, bw, bandWord){
   if (!sets.length) return "";
   const ws = sets.map(s => setW(s, e));
   const hand = e.equip === "dumbbell" ? (e.hands === "one" ? " one hand" : " each hand") : "";
+  const tm = isTimedEntry(e);
   if (ws.every(w => w === ws[0])) {
     const lead = ws[0] == null
       ? (e.band ? esc(e.band) + (bandWord || "") : bw)
       : ws[0] + " lb" + hand;
-    return lead + " &times; " + sets.map(s => s.reps).join(", ");
+    return lead + " &times; " + sets.map(s => repTxt(tm, s.reps)).join(", ");
   }
-  return sets.map((s, i) => (ws[i] == null ? bw : ws[i]) + "&times;" + s.reps).join(", ") + " lb" + hand;
+  return sets.map((s, i) => (ws[i] == null ? bw : ws[i]) + "&times;" + repTxt(tm, s.reps)).join(", ") + " lb" + hand;
 }
 
 /* ============================================================
@@ -950,7 +974,9 @@ function firstTarget(ex){
     reps: ex.repLow,
     tone: "new",
     chip: "First time",
-    msg: ex.banded
+    msg: ex.timed
+      ? "Log the weight and how many seconds you carried it. Time goes up first, weight once you reach " + mmss(ex.repHigh) + "."
+      : ex.banded
       ? "Log the band you use and how many you get."
       : ex.bw ? "Log how many you get."
       : "Type the weight you plan to use. From then on it fills itself in."
@@ -994,6 +1020,9 @@ function progress(ex, entry, prev){
       ? Object.assign({}, was, { msg: lead + " " + base, base: base })
       : { weight:w, reps:ex.repLow, tone:"hold", chip:"Same again",
           msg: lead + (ex.banded ? " Same band again." : ex.bw ? " Same again." : " Same weight again.") };
+  } else if (ex.timed) {
+    const r = timedNext(ex, judged, w, hitTop, avgRpe, prev, stalls);
+    next = r.next; stalls = r.stalls;
   } else if (!hitLow) {
     stalls += 1;
     if (stalls >= 2) {
@@ -1065,6 +1094,49 @@ function progress(ex, entry, prev){
   };
 }
 
+/* Coaching for a carry. Every number in judged is seconds. Time is built first, in 15 second
+   steps, to the top of the range (2:00); only then does the weight go up, and the time starts
+   again at the bottom (1:00). Falling short of last time's aim twice running eases the weight off. */
+function timedNext(ex, judged, w, hitTop, avgRpe, prev, stalls){
+  const top = ex.repHigh, step = TIMED.step, inc = ex.inc;
+  const pn = prev && prev.next;
+  const aimWas = (pn && pn.timed && pn.reps != null) ? pn.reps : null;
+  const least = Math.min.apply(null, judged);
+  const T = { timed:true };
+  if (hitTop && avgRpe != null && avgRpe >= 9) {
+    return { stalls:0, next: Object.assign({ weight:w, reps:top, tone:"hold", chip:"Hold",
+      msg:"Every set reached " + mmss(top) + ", but you rated it " + (Math.round(avgRpe*10)/10) +
+          ". Same weight and time once more, then add weight." }, T) };
+  }
+  if (hitTop) {
+    if (w) return { stalls:0, next: Object.assign({ weight:w + inc, reps:ex.repLow, tone:"good", chip:"Add " + inc + " lb",
+      msg:"Every set reached " + mmss(top) + ". Go to " + (w + inc) + " lb and start again at " + mmss(ex.repLow) + "." }, T) };
+    return { stalls:0, next: Object.assign({ weight:null, reps:ex.repLow, tone:"good", chip:"Add load",
+      msg:"Every set reached " + mmss(top) + ". Carry a weight next time and start again at " + mmss(ex.repLow) + "." }, T) };
+  }
+  if (judged.every(r => r >= top)) {
+    return { stalls:0, next: Object.assign({ weight:w, reps:top, tone:"hold", chip:"Stay at " + w + " lb",
+      msg:"Every set reached " + mmss(top) + ", but not all at " + w + " lb. Do every set at " + w +
+          " lb before the weight goes up." }, T) };
+  }
+  if (aimWas != null && least < aimWas) {
+    stalls += 1;
+    if (stalls >= 2 && w) {
+      const d = deloadTo(w, inc);
+      const back = Math.max(ex.repLow, Math.floor(least / step) * step);
+      return { stalls:0, next: Object.assign({ weight:d, reps:back, tone:"warn", chip:"Ease off",
+        msg:"Short of " + mmss(aimWas) + " two sessions running. Drop to " + d + " lb, carry for " + mmss(back) +
+            " and build the time back up." }, T) };
+    }
+    return { stalls:stalls, next: Object.assign({ weight:w, reps:aimWas, tone:"hold", chip:"Repeat",
+      msg:"Came up short of " + mmss(aimWas) + ". Same weight, and aim for " + mmss(aimWas) + " on every set again." }, T) };
+  }
+  const aim = Math.min(top, Math.floor(least / step) * step + step);
+  return { stalls:0, next: Object.assign({ weight:w, reps:aim, tone:"hold", chip:"Aim for " + mmss(aim),
+    msg:"Same weight, a little longer. Aim for " + mmss(aim) + " on every set. The weight goes up once every set reaches " +
+        mmss(top) + "." }, T) };
+}
+
 function targetFor(ex){
   const lift = S.lifts[ex.id];
   if (!lift || !lift.next) return firstTarget(ex);
@@ -1134,7 +1206,7 @@ async function connect(){
       S.sessions = (thaw((q.docs || []).map(x => x.data())) || [])
         .filter(function(x){ return x && !x.deleted; });
     } catch(e){}
-    if (migrateCoach()) { try { Promise.resolve(pushState()).catch(function(){}); } catch(e){} }
+    if (migrateCoach() | migrateTimed()) { try { Promise.resolve(pushState()).catch(function(){}); } catch(e){} }
     cacheLocal();
   } catch(e){ /* offline / not granted -> local only */ }
   finally { render(); }
@@ -1280,6 +1352,7 @@ async function doFinish(){
     };
     if (ex.extra) en.extra = true;
     if (ex.custom) { en.custom = true; if (ex.bw) en.bw = true; }
+    if (ex.timed) en.timed = true;
     entries.push(en);
   }
   if (!entries.some(function(x){ return !x.skipped; })) {
@@ -1717,7 +1790,7 @@ function topbar(){
 function targetText(ex, t){
   if (ex.banded) return '<em>' + ex.sets + ' &times; ' + t.reps + '</em>';
   if (t.weight == null) return '<em>set a weight</em>';
-  return t.weight + '<em> lb &middot; ' + ex.sets + '&times;' + t.reps + '</em>';
+  return t.weight + '<em> lb &middot; ' + ex.sets + '&times;' + repTxt(ex.timed, t.reps) + '</em>';
 }
 
 function viewHome(){
@@ -1736,7 +1809,7 @@ function viewHome(){
   for (const ex of list) {
     const t = targetFor(ex);
     h += '<li><div class="pv-n"><b>' + esc(ex.name) + '</b><i>' + ex.sets + ' sets &middot; ' +
-         (ex.repLow === ex.repHigh ? ex.repLow : ex.repLow + "-" + ex.repHigh) + ' reps &middot; rest ' + mmss(ex.rest) +
+         rangeTxt(ex) + ' &middot; rest ' + mmss(ex.rest) +
          '</i></div><div class="pv-t">' + targetText(ex, t) + '</div></li>';
   }
   h += '</ul>';
@@ -1772,7 +1845,7 @@ function setsBlock(ex, e, t){
   e.sets.forEach((s, i) => {
     h += '<div class="done"><span class="lbl">' + (i+1) + '</span><span class="val">' +
          weightLabel(ex, setW(s, e), e.band) +
-         ' &times; ' + s.reps + (s.rpe ? '  &middot;  RPE ' + s.rpe : '') +
+         ' &times; ' + repTxt(ex.timed, s.reps) + (s.rpe ? '  &middot;  RPE ' + s.rpe : '') +
          '</span><button class="undo" data-act="undo" data-ex="' + ex.id + '" data-i="' + i + '" type="button">Undo</button></div>';
     h += '<div class="rpe-lbl">How hard was set ' + (i+1) + '?</div>';
     h += '<div class="rpe">' + [6,7,8,9,10].map(v =>
@@ -1795,7 +1868,7 @@ function setsBlock(ex, e, t){
     const wVal = ((e.blank && e.typed == null) || totalVal == null) ? "" : (perSide ? perSideFrom(ex, totalVal) : totalVal);
     const rVal = prevSet ? prevSet.reps : t.reps;
     h += '<div class="capt">' +
-         (noLoad(ex) ? '' : '<b>' + weightCaption(ex) + '</b>') + '<b>Reps</b></div>';
+         (noLoad(ex) ? '' : '<b>' + weightCaption(ex) + '</b>') + '<b>' + (ex.timed ? 'Seconds' : 'Reps') + '</b></div>';
     h += '<div class="row">';
     if (!noLoad(ex)) {
       h += '<div class="step w">' +
@@ -1805,9 +1878,10 @@ function setsBlock(ex, e, t){
            '<button data-act="w+" data-ex="' + ex.id + '" type="button" aria-label="More weight">+</button></div>';
     }
     h += '<div class="step r"' + (noLoad(ex) ? ' style="flex:1"' : '') + '>' +
-         '<button data-act="r-" data-ex="' + ex.id + '" type="button" aria-label="Fewer reps">&minus;</button>' +
-         '<input id="r_' + ex.id + '" type="number" inputmode="numeric" step="1" value="' + rVal + '" aria-label="Reps">' +
-         '<button data-act="r+" data-ex="' + ex.id + '" type="button" aria-label="More reps">+</button></div>';
+         '<button data-act="r-" data-ex="' + ex.id + '" type="button" aria-label="' + (ex.timed ? 'Less time' : 'Fewer reps') + '">&minus;</button>' +
+         '<input id="r_' + ex.id + '" type="number" inputmode="numeric" step="' + (ex.timed ? TIMED.step : 1) + '" value="' + rVal +
+         '" aria-label="' + (ex.timed ? 'Seconds' : 'Reps') + '">' +
+         '<button data-act="r+" data-ex="' + ex.id + '" type="button" aria-label="' + (ex.timed ? 'More time' : 'More reps') + '">+</button></div>';
     h += '</div>';
     if (!noLoad(ex) && totalLine(ex, wVal) !== "") {
       h += '<div class="totline" id="tot_' + ex.id + '">' + totalLine(ex, wVal) + '</div>';
@@ -1912,7 +1986,7 @@ function viewSession(){
     if (ex.extra) h += '<div class="ex-added">Added today</div>';
     h += '<div class="ex-head"><h2>' + esc(ex.name) + '</h2><span class="chip ' + t.tone + '">' + esc(t.chip) + '</span></div>';
     h += '<div class="ex-sub">' + ex.sets + ' sets &times; ' +
-         (ex.repLow === ex.repHigh ? ex.repLow : ex.repLow + "-" + ex.repHigh) + ' reps &middot; rest ' +
+         rangeTxt(ex) + ' &middot; rest ' +
          mmss(ex.rest) + '</div>';
     const tgt = entryTarget(ex, e);
     h += '<div class="setsday"><span>Sets today</span><div class="mini sm">' +
@@ -1928,8 +2002,8 @@ function viewSession(){
       const varied = ws.length > 1 && ws.some(w => w !== ws[0]);
       h += '<span class="prev">Last time ' +
            (varied
-             ? lift.reps.map((r, i) => (ws[i] == null ? "BW" : ws[i]) + "&times;" + r).join(", ") + " lb"
-             : weightLabel(ex, lift.weight, lift.band) + ' &times; ' + lift.reps.join(", ")) +
+             ? lift.reps.map((r, i) => (ws[i] == null ? "BW" : ws[i]) + "&times;" + repTxt(ex.timed, r)).join(", ") + " lb"
+             : weightLabel(ex, lift.weight, lift.band) + ' &times; ' + lift.reps.map(r => repTxt(ex.timed, r)).join(", ")) +
            '  &middot;  ' + fmtDate(lift.date) + '</span>';
     }
     h += '</div>';
@@ -2086,6 +2160,31 @@ function migrateCoach(){
   S.prefs = Object.assign({}, S.prefs, { coachV: COACH_V });
   return true;
 }
+/* Once per change to the carry rules: replay just the carries from History, so the next
+   recommendation is in seconds. Every other lift keeps its saved coaching untouched. */
+function migrateTimed(){
+  if (prefs().timedV === TIMED_V) return false;
+  const ids = {};
+  for (const s of S.sessions) for (const e of (s.entries || [])) if (isTimedEntry(e)) ids[e.id] = 1;
+  if (Object.keys(ids).length) {
+    const ordered = S.sessions.slice().sort(function(a,b){
+      return String(a.date||"").localeCompare(String(b.date||"")) ||
+             String(a.id||"").localeCompare(String(b.id||""));
+    });
+    const fresh = {};
+    for (const rec of ordered) {
+      for (const en of (rec.entries || [])) {
+        if (!ids[en.id] || !en.sets || !en.sets.length) continue;
+        const ex = exDefById(en.id);
+        if (!ex) continue;
+        fresh[en.id] = progress(ex, en, fresh[en.id]);
+      }
+    }
+    S.lifts = Object.assign({}, S.lifts, fresh);
+  }
+  S.prefs = Object.assign({}, S.prefs, { timedV: TIMED_V });
+  return true;
+}
 function persistSession(rec){
   cacheLocal();
   try { Promise.resolve(pushState()).catch(function(){}); } catch(e){}
@@ -2208,7 +2307,8 @@ function viewEdit(){
     h += '<div class="ed-sets">';
     if (e.sets.length) {
       h += '<div class="ed-set ed-capt"><span class="ed-n"></span>' +
-           (ex.banded ? '' : '<b>Weight</b>') + '<b>Reps</b><b class="ed-c-rpe">How hard</b><span class="ed-c-x"></span></div>';
+           (ex.banded ? '' : '<b>Weight</b>') + '<b>' + ((ex.timed || isTimedEntry(e)) ? 'Seconds' : 'Reps') +
+           '</b><b class="ed-c-rpe">How hard</b><span class="ed-c-x"></span></div>';
     }
     e.sets.forEach(function(st, i){
       const sw = setW(st, e);
@@ -2518,8 +2618,12 @@ document.addEventListener("click", function(ev){
 
     case "w-": { const ex = curEx(); if (ex) { stepInput("w_"+exId, -weightStep(ex), 0); updateTotal(exId); updateWarm(exId); } break; }
     case "w+": { const ex = curEx(); if (ex) { stepInput("w_"+exId, weightStep(ex), 0); updateTotal(exId); updateWarm(exId); } break; }
-    case "r-": stepInput("r_"+exId, -1, 1); break;
-    case "r+": stepInput("r_"+exId, 1, 1); break;
+    case "r-": case "r+": {
+      const rx = S.draft && draftExercises().find(e => e.id === exId);
+      const st = (rx && rx.timed) ? TIMED.step : 1;
+      stepInput("r_"+exId, a === "r-" ? -st : st, 1);
+      break;
+    }
     case "log": logSet(exId); break;
     case "addset": case "tgt+": case "tgt-": {
       // Sets today. Never below the sets already logged, never below 1.
@@ -2788,7 +2892,7 @@ document.addEventListener("keydown", function(ev){
    BOOT
    ============================================================ */
 loadLocal();
-if (migrateCoach()) cacheLocal();
+if (migrateCoach() | migrateTimed()) cacheLocal();
 render();
 connect();
 // Light up the Drive backup section once the connector capability answers.
