@@ -635,11 +635,12 @@ const HANDS_DEFAULT = { one_arm_row:"one" };
 
 /* Bumped on every publish, and shown at the foot of Settings, so it is possible to tell from
    the phone which build is actually running. */
-const BUILD = "2026-10-14a";
+const BUILD = "2026-12-07a";
 
 /* Bumped when the coaching rules change, so the app replays her history once under the new rules
-   and the next recommendation matches them. 2 = judged on the sets she actually did (2026-09-29). */
-const COACH_V = 2;
+   and the next recommendation matches them. 2 = judged on the sets she actually did (2026-09-29).
+   3 = a banded lift short of the target is not a stall on a new band, or when the reps went up. */
+const COACH_V = 3;
 
 /* Every date the app writes is an Ottawa date, whatever clock the phone or browser is on.
    toISOString() is UTC, which put any workout started after 8pm (7pm in winter) on tomorrow. */
@@ -980,6 +981,16 @@ function progress(ex, entry, prev){
   const hitTop = full && judged.every((r, i) => r >= ex.repHigh && atTop[i]);
   const hitLow = n > 0 && judged.every(r => r >= ex.repLow);
   const avgRpe = rpes.length ? rpes.reduce((a,b)=>a+b,0) / rpes.length : null;
+  // Banded lifts: a change of band resets the count, and so does beating last time's reps on the
+  // same band. Moving to a lighter band always costs reps; that is progress, not a stall.
+  const bandKey = b => String(b || "").trim().toLowerCase();
+  const prevBand = prev && prev.band;
+  const newBand = !!(ex.banded && entry.band && prevBand && bandKey(entry.band) !== bandKey(prevBand));
+  const prevReps = (prev && prev.reps) || [];
+  const common = Math.min(prevReps.length, n);
+  let gain = 0;
+  for (let i = 0; i < common; i++) gain += judged[i] - prevReps[i];
+  const repsUp = !!(ex.banded && !newBand && common > 0 && gain > 0);
   let stalls = (prev && prev.stalls) || 0;
   let next;
 
@@ -994,6 +1005,12 @@ function progress(ex, entry, prev){
       ? Object.assign({}, was, { msg: lead + " " + base, base: base })
       : { weight:w, reps:ex.repLow, tone:"hold", chip:"Same again",
           msg: lead + (ex.banded ? " Same band again." : ex.bw ? " Same again." : " Same weight again.") };
+  } else if (!hitLow && (newBand || repsUp)) {
+    stalls = 0;
+    const aim = Math.min(ex.repLow, Math.min.apply(null, judged) + 1);
+    next = { weight:null, reps:aim, tone:"hold", chip:"Add a rep",
+      msg:(newBand ? "New band, so fewer reps is expected." : "More reps than last time on this band.") +
+          " Same band again. Aim for " + aim + " on every set, and build to " + ex.repLow + "." };
   } else if (!hitLow) {
     stalls += 1;
     if (stalls >= 2) {
@@ -1013,7 +1030,7 @@ function progress(ex, entry, prev){
       }
     } else {
       next = { weight:w, reps:ex.repLow, tone:"hold", chip:"Repeat",
-        msg:"You came up short of " + ex.repLow + "." + (ex.bw ? "" : " Same weight again,") +
+        msg:"You came up short of " + ex.repLow + "." + (ex.bw ? "" : ex.banded ? " Same band again." : " Same weight again,") +
             " Get every set to " + ex.repLow + "." };
     }
   } else if (hitTop && avgRpe != null && avgRpe >= 9) {
