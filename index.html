@@ -502,6 +502,7 @@ input,textarea{font:inherit;color:inherit}
 .ed-capt .ed-c-rpe{flex:none;width:72px}
 .ed-capt .ed-c-x{flex:none;width:44px}
 .ed-set select{width:72px}
+.ed-set .ed-band{font-family:var(--f-body);font-size:15px}
 .ed-set .ed-x{
   flex:none;width:44px;height:44px;border:1px solid var(--line);border-radius:12px;
   color:var(--ink-3);font-size:20px;background:var(--surface);
@@ -635,7 +636,7 @@ const HANDS_DEFAULT = { one_arm_row:"one" };
 
 /* Bumped on every publish, and shown at the foot of Settings, so it is possible to tell from
    the phone which build is actually running. */
-const BUILD = "2026-12-07a";
+const BUILD = "2026-12-07b";
 
 /* Bumped when the coaching rules change, so the app replays her history once under the new rules
    and the next recommendation matches them. 2 = judged on the sets she actually did (2026-09-29).
@@ -921,6 +922,37 @@ function topWeight(e){
   }
   return top != null ? top : (e.weight != null ? e.weight : null);
 }
+/* ---------- per-set bands ----------
+   A banded set stores the band it was done on. Sets from before build 2026-12-07b have none, so a
+   set without its own falls back to the band on the entry. */
+function setBand(s, e){
+  const own = s && s.band != null ? String(s.band).trim() : "";
+  if (own) return own;
+  const b = e && e.band != null ? String(e.band).trim() : "";
+  return b || null;
+}
+function bandKey(b){ return String(b || "").trim().toLowerCase(); }
+/* The band she worked on that day: the one used for the most sets (on a tie, the first to get
+   there). Sets on any other band are saved and shown, but the coaching is about this one. */
+function mainBand(e){
+  const count = {}, name = {};
+  let best = null;
+  for (const st of (e.sets || [])) {
+    const b = setBand(st, e);
+    if (!b) continue;
+    const k = bandKey(b);
+    if (!(k in count)) { count[k] = 0; name[k] = b; }
+    count[k] += 1;
+    if (best == null || count[k] > count[best]) best = k;
+  }
+  if (best != null) return name[best];
+  const b = e && e.band != null ? String(e.band).trim() : "";
+  return b || null;
+}
+function bandsVary(bs){
+  return bs.length > 1 && bs.some(b => bandKey(b) !== bandKey(bs[0]));
+}
+
 /* One line for a finished exercise. "135 lb &times; 8, 8, 7" when every set used the same weight,
    "135&times;8, 135&times;7, 125&times;8 lb" when it changed. bw is the word for no weight. */
 function setsSummary(e, bw, bandWord){
@@ -928,9 +960,13 @@ function setsSummary(e, bw, bandWord){
   if (!sets.length) return "";
   const ws = sets.map(s => setW(s, e));
   const hand = e.equip === "dumbbell" ? (e.hands === "one" ? " one hand" : " each hand") : "";
+  const bs = sets.map(s => setBand(s, e));
+  if (ws.every(w => w == null) && bandsVary(bs)) {
+    return sets.map((s, i) => (bs[i] ? esc(bs[i]) : bw) + "&times;" + s.reps).join(", ");
+  }
   if (ws.every(w => w === ws[0])) {
     const lead = ws[0] == null
-      ? (e.band ? esc(e.band) + (bandWord || "") : bw)
+      ? (bs[0] ? esc(bs[0]) + (bandWord || "") : bw)
       : ws[0] + " lb" + hand;
     return lead + " &times; " + sets.map(s => s.reps).join(", ");
   }
@@ -976,20 +1012,28 @@ function progress(ex, entry, prev){
   const judged = reps;
   // A set done lighter than the top weight still counts as reaching the range, but it can never
   // earn a weight increase: the top of the range has to be hit at the top weight.
-  const atTop  = done.map(s => { const sw = setW(s, entry); return w == null || sw == null || sw >= w; });
+  // Banded lifts work the same way with bands: a set on another band than her main one counts as
+  // a set done, but its reps say nothing about the main band, so they are left out of the judging.
+  const main   = ex.banded ? mainBand(entry) : null;
+  const onMain = done.map(s => { const sb = ex.banded ? setBand(s, entry) : null;
+                                 return !main || !sb || bandKey(sb) === bandKey(main); });
+  const mainReps = reps.filter((r, i) => onMain[i]);
+  const atTop  = done.map((s, i) => {
+    if (ex.banded) return onMain[i];
+    const sw = setW(s, entry); return w == null || sw == null || sw >= w;
+  });
   const full   = n >= minSets(ex);
   const hitTop = full && judged.every((r, i) => r >= ex.repHigh && atTop[i]);
-  const hitLow = n > 0 && judged.every(r => r >= ex.repLow);
+  const hitLow = n > 0 && mainReps.length > 0 && mainReps.every(r => r >= ex.repLow);
   const avgRpe = rpes.length ? rpes.reduce((a,b)=>a+b,0) / rpes.length : null;
   // Banded lifts: a change of band resets the count, and so does beating last time's reps on the
   // same band. Moving to a lighter band always costs reps; that is progress, not a stall.
-  const bandKey = b => String(b || "").trim().toLowerCase();
   const prevBand = prev && prev.band;
-  const newBand = !!(ex.banded && entry.band && prevBand && bandKey(entry.band) !== bandKey(prevBand));
-  const prevReps = (prev && prev.reps) || [];
-  const common = Math.min(prevReps.length, n);
+  const newBand = !!(ex.banded && main && prevBand && bandKey(main) !== bandKey(prevBand));
+  const prevReps = (prev && (prev.bandReps || prev.reps)) || [];
+  const common = Math.min(prevReps.length, mainReps.length);
   let gain = 0;
-  for (let i = 0; i < common; i++) gain += judged[i] - prevReps[i];
+  for (let i = 0; i < common; i++) gain += mainReps[i] - prevReps[i];
   const repsUp = !!(ex.banded && !newBand && common > 0 && gain > 0);
   let stalls = (prev && prev.stalls) || 0;
   let next;
@@ -1007,7 +1051,7 @@ function progress(ex, entry, prev){
           msg: lead + (ex.banded ? " Same band again." : ex.bw ? " Same again." : " Same weight again.") };
   } else if (!hitLow && (newBand || repsUp)) {
     stalls = 0;
-    const aim = Math.min(ex.repLow, Math.min.apply(null, judged) + 1);
+    const aim = Math.min(ex.repLow, Math.min.apply(null, mainReps) + 1);
     next = { weight:null, reps:aim, tone:"hold", chip:"Add a rep",
       msg:(newBand ? "New band, so fewer reps is expected." : "More reps than last time on this band.") +
           " Same band again. Aim for " + aim + " on every set, and build to " + ex.repLow + "." };
@@ -1052,6 +1096,12 @@ function progress(ex, entry, prev){
       next = { weight:null, reps:ex.repHigh, tone:"good", chip:"Add load",
         msg:"Top of the range on every set. Hold a light plate next time, or slow the lowering right down." };
     }
+  } else if (judged.every(r => r >= ex.repHigh) && ex.banded) {
+    // Every rep target was hit, but some sets were on another band than the main one.
+    stalls = 0;
+    next = { weight:null, reps:ex.repHigh, tone:"hold", chip:"Same band",
+      msg:"Every set reached " + ex.repHigh + ", but not all on " + main + ". Do every set on " + main +
+          " before you change band." };
   } else if (judged.every(r => r >= ex.repHigh)) {
     // Every rep target was hit, but some sets were done lighter than the top weight.
     stalls = 0;
@@ -1060,21 +1110,25 @@ function progress(ex, entry, prev){
           " before the weight goes up." };
   } else {
     stalls = 0;
-    const aim = Math.min(ex.repHigh, Math.min.apply(null, judged) + 1);
+    const aim = Math.min(ex.repHigh, Math.min.apply(null, ex.banded ? mainReps : judged) + 1);
     next = { weight:w, reps:aim, tone:"hold", chip:"Add a rep",
-      msg:"Same weight. Aim for " + aim + " on every set before the weight goes up." };
+      msg:(ex.banded ? "Same band." : "Same weight.") + " Aim for " + aim + " on every set before the weight goes up." };
   }
 
   const hist = ((prev && prev.history) || []).slice(0, 11);
   const weights = entry.sets.filter(s => s.reps != null).map(s => setW(s, entry));
-  hist.unshift({ date: entry.date, weight: w, weights: weights.slice(), reps: reps.slice(), band: entry.band || null });
+  const bands = ex.banded ? done.map(s => setBand(s, entry)) : null;
+  hist.unshift({ date: entry.date, weight: w, weights: weights.slice(), reps: reps.slice(),
+                 band: main || entry.band || null, bands: bands });
 
   return {
     weight: w,
     weights: weights,
     reps: reps.slice(),
     rpes: rpes.slice(),
-    band: entry.band || (prev && prev.band) || null,
+    band: main || entry.band || (prev && prev.band) || null,
+    bands: bands,
+    bandReps: ex.banded ? mainReps.slice() : null,
     date: entry.date,
     stalls: stalls,
     next: next,
@@ -1217,7 +1271,11 @@ function logSet(exId){
   e.weight = noLoad(ex) ? null : w;
   e.blank = false;
   delete e.typed;
-  e.sets.push({ reps: r, rpe: null, weight: e.weight });
+  const st = { reps: r, rpe: null, weight: e.weight };
+  // A banded set keeps the band in the box when it was logged; changing the box later only
+  // changes the sets still to come.
+  if (ex.banded) st.band = (e.band || "").trim() || null;
+  e.sets.push(st);
   saveDraft();
   startRest(ex);
   render();
@@ -1293,8 +1351,11 @@ async function doFinish(){
       equip: noLoad(ex) ? null : equipFor(ex), hands: handsFor(ex),
       note: (e && e.note) || "", date: d.date,
       skipped: !done,
-      sets: done ? e.sets.map(s => ({ reps:s.reps, rpe:s.rpe, weight:setW(s, e) })) : []
+      sets: done ? e.sets.map(s => ex.banded
+              ? { reps:s.reps, rpe:s.rpe, weight:setW(s, e), band:setBand(s, e) }
+              : { reps:s.reps, rpe:s.rpe, weight:setW(s, e) }) : []
     };
+    if (ex.banded && done) en.band = mainBand(en);
     if (ex.extra) en.extra = true;
     if (ex.custom) { en.custom = true; if (ex.bw) en.bw = true; }
     entries.push(en);
@@ -1455,7 +1516,7 @@ function historyCsv(list){
         continue;
       }
       sets.forEach(function(s, i){
-        rows.push([rec.date, day, e.name, i + 1, setW(s, e), s.reps, s.rpe || "", e.band || "", eq, hands, "",
+        rows.push([rec.date, day, e.name, i + 1, setW(s, e), s.reps, s.rpe || "", setBand(s, e) || "", eq, hands, "",
                    i === 0 ? (e.note || "") : "", mins, e.id, rec.id]);
       });
     }
@@ -1788,7 +1849,7 @@ function setsBlock(ex, e, t){
   let h = '<div class="sets">';
   e.sets.forEach((s, i) => {
     h += '<div class="done"><span class="lbl">' + (i+1) + '</span><span class="val">' +
-         weightLabel(ex, setW(s, e), e.band) +
+         weightLabel(ex, setW(s, e), ex.banded ? setBand(s, e) : e.band) +
          ' &times; ' + s.reps + (s.rpe ? '  &middot;  RPE ' + s.rpe : '') +
          '</span><button class="undo" data-act="undo" data-ex="' + ex.id + '" data-i="' + i + '" type="button">Undo</button></div>';
     h += '<div class="rpe-lbl">How hard was set ' + (i+1) + '?</div>';
@@ -1943,8 +2004,11 @@ function viewSession(){
     if (lift && lift.date && lift.reps && lift.reps.length) {
       const ws = lift.weights || [];
       const varied = ws.length > 1 && ws.some(w => w !== ws[0]);
+      const lbs = lift.bands || [];
       h += '<span class="prev">Last time ' +
-           (varied
+           (ex.banded && bandsVary(lbs)
+             ? lift.reps.map((r, i) => esc(lbs[i] || "?") + "&times;" + r).join(", ")
+             : varied
              ? lift.reps.map((r, i) => (ws[i] == null ? "BW" : ws[i]) + "&times;" + r).join(", ") + " lb"
              : weightLabel(ex, lift.weight, lift.band) + ' &times; ' + lift.reps.join(", ")) +
            '  &middot;  ' + fmtDate(lift.date) + '</span>';
@@ -1971,6 +2035,7 @@ function viewSession(){
       h += '<div class="bandrow"><label for="b_' + ex.id + '">Band</label>' +
            '<input id="b_' + ex.id + '" data-act="band" data-ex="' + ex.id + '" value="' + esc(e.band) +
            '" placeholder="which colour today?"></div>';
+      if (e.sets.length) h += '<div class="setsday-help">Change it before a set to log that set on another band.</div>';
     }
 
     if (!e.sets.length) h += '<div id="warm_' + ex.id + '">' + warmBlock(ex, warmFrom(e, t)) + '</div>';
@@ -2175,7 +2240,13 @@ function saveEdit(){
     const done = !!(e.sets && e.sets.length);
     let top = null;
     for (const s of (done ? e.sets : [])) if (s.weight != null && (top == null || s.weight > top)) top = s.weight;
-    return Object.assign({}, e, { skipped: !done, sets: done ? e.sets : [], weight: top });
+    const out = Object.assign({}, e, { skipped: !done, sets: done ? e.sets : [], weight: top });
+    const ex = exDefById(e.id);
+    if (ex && ex.banded && done) {
+      out.sets = e.sets.map(st => Object.assign({}, st, { band: setBand(st, e) }));
+      out.band = mainBand(out);
+    }
+    return out;
   });
   for (const e of rec.entries) e.date = rec.date;
   if (PROGRAM[rec.day]) rec.dayName = PROGRAM[rec.day].name;
@@ -2217,21 +2288,18 @@ function viewEdit(){
     const ex = exDefById(e.id) || { id:e.id, name:e.name, banded:false };
     h += '<div class="card ex">';
     h += '<div class="ex-head"><h2>' + esc(e.name || ex.name) + '</h2></div>';
-    if (ex.banded) {
-      h += '<div class="bandrow"><label for="eb_' + e.id + '">Band</label>' +
-           '<input id="eb_' + e.id + '" data-act="ehband" data-ex="' + e.id + '" value="' + esc(e.band || "") +
-           '" placeholder="which colour?"></div>';
-    }
     h += '<div class="ed-sets">';
     if (e.sets.length) {
       h += '<div class="ed-set ed-capt"><span class="ed-n"></span>' +
-           (ex.banded ? '' : '<b>Weight</b>') + '<b>Reps</b><b class="ed-c-rpe">How hard</b><span class="ed-c-x"></span></div>';
+           (ex.banded ? '<b>Band</b>' : '<b>Weight</b>') + '<b>Reps</b><b class="ed-c-rpe">How hard</b><span class="ed-c-x"></span></div>';
     }
     e.sets.forEach(function(st, i){
       const sw = setW(st, e);
       h += '<div class="ed-set"><span class="ed-n">' + (i+1) + '</span>' +
-           (ex.banded ? '' :
-             '<input class="ed-reps" data-act="ehsw" data-ex="' + e.id + '" data-i="' + i + '" type="number" ' +
+           (ex.banded
+             ? '<input class="ed-reps ed-band" data-act="ehsb" data-ex="' + e.id + '" data-i="' + i + '" ' +
+               'value="' + esc(setBand(st, e) || "") + '" placeholder="colour" aria-label="Band, set ' + (i+1) + '">'
+             : '<input class="ed-reps" data-act="ehsw" data-ex="' + e.id + '" data-i="' + i + '" type="number" ' +
              'inputmode="decimal" step="2.5" value="' + (sw == null ? "" : sw) + '" placeholder="BW" ' +
              'aria-label="Total weight, set ' + (i+1) + '">') +
            '<input class="ed-reps" data-act="ehreps" data-ex="' + e.id + '" data-i="' + i + '" type="number" ' +
@@ -2612,8 +2680,10 @@ document.addEventListener("click", function(ev){
       if (!en) break;
       const ex = exDefById(exId);
       const last = en.sets[en.sets.length - 1];
-      en.sets.push({ reps: last ? last.reps : (ex ? ex.repLow : 8), rpe: null,
-                     weight: last ? (last.weight != null ? last.weight : null) : null });
+      const ns = { reps: last ? last.reps : (ex ? ex.repLow : 8), rpe: null,
+                   weight: last ? (last.weight != null ? last.weight : null) : null };
+      if (ex && ex.banded) ns.band = last ? setBand(last, en) : (en.band || null);
+      en.sets.push(ns);
       render();
       break;
     }
@@ -2745,7 +2815,10 @@ document.addEventListener("change", function(ev){
   if (!el) return;
   const a = el.getAttribute("data-act"), exId = el.getAttribute("data-ex");
   if (a === "band" && S.draft && S.draft.entries[exId]) {
-    S.draft.entries[exId].band = el.value; saveDraft();
+    const en = S.draft.entries[exId];
+    // Sets logged before per-set bands have none of their own: pin them to the old band first.
+    for (const st of en.sets) if (st.band == null) st.band = (en.band || "").trim() || null;
+    en.band = el.value; saveDraft();
   } else if (a === "notetext" && S.draft && S.draft.entries[exId]) {
     S.draft.entries[exId].note = el.value; saveDraft();
   } else if (a === "ehdate") {
@@ -2755,9 +2828,15 @@ document.addEventListener("change", function(ev){
     const i = Number(el.getAttribute("data-i"));
     const v = el.value === "" ? null : Number(el.value);
     if (en && en.sets[i]) en.sets[i].weight = (v == null || isNaN(v)) ? null : Math.max(0, v);
-  } else if (a === "ehband") {
+  } else if (a === "ehsb") {
     const en = editEntry(exId);
-    if (en) en.band = el.value || null;
+    const i = Number(el.getAttribute("data-i"));
+    if (en && en.sets[i]) {
+      // Pin every set to the band it shows before changing one, so the others stay put.
+      for (const st of en.sets) st.band = setBand(st, en);
+      en.sets[i].band = el.value.trim() || null;
+      en.band = mainBand(en);
+    }
   } else if (a === "ehnote") {
     const en = editEntry(exId);
     if (en) en.note = el.value;
